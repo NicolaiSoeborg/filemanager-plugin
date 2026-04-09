@@ -1,399 +1,413 @@
-VERSION = "3.4.0"
+VERSION = "4.0.0"
 
--- Let the user disable showing of dotfiles like ".editorconfig" or ".DS_STORE"
-if GetOption("filemanager-showdotfiles") == nil then
-	AddOption("filemanager-showdotfiles", true)
+local micro = import("micro")
+local config = import("micro/config")
+local buffer = import("micro/buffer")
+local shell = import("micro/shell")
+local os = import("os")
+local filepath = import("filepath")
+local runtime = import("runtime")
+
+-- =============================================================================
+-- CONFIGURATION
+-- =============================================================================
+
+function init()
+	config.RegisterCommonOption("filemanager", "showdotfiles", true)
+
+	config.RegisterCommonOption("filemanager", "compressparent", true)
+	config.RegisterCommonOption("filemanager", "foldersfirst", true)
+	config.RegisterCommonOption("filemanager", "openonstart", false)
+	config.RegisterCommonOption("filemanager", "treewidth", 30)
+	config.RegisterCommonOption("filemanager", "followactive", true)
+	config.RegisterCommonOption("filemanager", "showsize", false)
+	config.RegisterCommonOption("filemanager", "showperms", false)
+	config.RegisterCommonOption("filemanager", "trashdefault", true)
+	config.RegisterCommonOption("filemanager", "vimbindings", true)
+
+	config.MakeCommand("tree", toggle_tree, config.NoComplete)
+	config.MakeCommand("rename", rename_at_cursor, config.NoComplete)
+	config.MakeCommand("touch", new_file, config.NoComplete)
+	config.MakeCommand("mkdir", new_dir, config.NoComplete)
+	config.MakeCommand("rm", prompt_delete_at_cursor, config.NoComplete)
+	config.MakeCommand("rm!", force_delete_at_cursor, config.NoComplete)
+	config.MakeCommand("copy", copy_at_cursor, config.NoComplete)
+	config.MakeCommand("cut", cut_at_cursor, config.NoComplete)
+	config.MakeCommand("paste", paste_clipboard, config.NoComplete)
+	config.MakeCommand("bookmark", bookmark_current_dir, config.NoComplete)
+	config.MakeCommand("bookmarks", open_bookmarks, config.NoComplete)
+
+	config.AddRuntimeFile("filemanager", config.RTSyntax, "syntax.yaml")
+
+	if config.GetGlobalOption("filemanager.openonstart") then
+		open_tree()
+		if tree_view ~= nil then
+			micro.CurPane():NextSplit()
+		end
+	end
 end
 
--- Let the user disable showing files ignored by the VCS (i.e. gitignored)
-if GetOption("filemanager-showignored") == nil then
-	AddOption("filemanager-showignored", true)
-end
+-- =============================================================================
+-- STATE
+-- =============================================================================
 
--- Let the user disable going to parent directory via left arrow key when file selected (not directory)
-if GetOption("filemanager-compressparent") == nil then
-	AddOption("filemanager-compressparent", true)
-end
-
--- Let the user choose to list sub-folders first when listing the contents of a folder
-if GetOption("filemanager-foldersfirst") == nil then
-	AddOption("filemanager-foldersfirst", true)
-end
-
--- Lets the user have the filetree auto-open any time Micro is opened
--- false by default, as it's a rather noticable user-facing change
-if GetOption("filemanager-openonstart") == nil then
-	AddOption("filemanager-openonstart", false)
-end
-
--- Clear out all stuff in Micro's messenger
-local function clear_messenger()
-	messenger:Reset()
-	messenger:Clear()
-end
-
--- Holds the CurView() we're manipulating
 local tree_view = nil
--- Keeps track of the current working directory
-local current_dir = WorkingDirectory()
--- Keep track of current highest visible indent to resize width appropriately
+local current_dir = ""
 local highest_visible_indent = 0
--- Holds a table of paths -- objects from new_listobj() calls
 local scanlist = {}
 
--- Get a new object used when adding to scanlist
+-- Clipboard for copy/cut/paste
+local clipboard = {
+	paths = {},    -- list of absolute paths
+	mode = nil,    -- "copy" or "cut"
+}
+
+-- Multi-select state
+local selected = {}  -- set of absolute paths -> true
+
+-- Search state
+local search_query = ""
+local search_matches = {}  -- list of scanlist indices
+local search_index = 0
+
+-- Git status cache
+
+-- Bookmarks
+local bookmarks = {}
+
+-- Debounce
+local last_refresh_time = 0
+
+-- =============================================================================
+-- UTILITIES
+-- =============================================================================
+
+local function repeat_str(str, len)
+	local t = {}
+	for i = 1, len do
+		t[i] = str
+	end
+	return table.concat(t)
+end
+
+local function is_dir(path)
+	local info, err = os.Stat(path)
+	if info ~= nil then
+		return info:IsDir()
+	end
+	return nil
+end
+
+local function get_basename(path)
+	if path == nil then return nil end
+	return filepath.Base(path)
+end
+
+local function is_dotfile(name)
+	return string.sub(name, 1, 1) == "."
+end
+
+local function path_exists(path)
+	local info, err = os.Stat(path)
+	if err ~= nil then
+		return os.IsExist(err)
+	end
+	return info ~= nil
+end
+
+local function dirname_and_join(path, name)
+	return filepath.Join(filepath.Dir(path), name)
+end
+
+local function get_working_dir()
+	local wd, _ = os.Getwd()
+	return wd
+end
+
+local function is_macos()
+	return runtime.GOOS == "darwin"
+end
+
+local function format_size(size)
+	if size < 1024 then
+		return string.format("%dB", size)
+	elseif size < 1024 * 1024 then
+		return string.format("%.1fK", size / 1024)
+	elseif size < 1024 * 1024 * 1024 then
+		return string.format("%.1fM", size / (1024 * 1024))
+	else
+		return string.format("%.1fG", size / (1024 * 1024 * 1024))
+	end
+end
+
+local function format_perms(mode)
+	local function rwx(bits)
+		local r = (bits >= 4) and "r" or "-"
+		bits = bits % 4
+		local w = (bits >= 2) and "w" or "-"
+		bits = bits % 2
+		local x = (bits >= 1) and "x" or "-"
+		return r .. w .. x
+	end
+	local m = mode % 512 -- octal 0777
+	local owner = math.floor(m / 64)
+	local group = math.floor((m % 64) / 8)
+	local other = m % 8
+	return rwx(owner) .. rwx(group) .. rwx(other)
+end
+
+
+-- =============================================================================
+-- TREE DATA MODEL (scanlist + ownership)
+-- =============================================================================
+
 local function new_listobj(p, d, o, i)
 	return {
-		["abspath"] = p,
-		["dirmsg"] = d,
-		["owner"] = o,
-		["indent"] = i,
-		-- Since decreasing/increasing is common, we include these with the object
-		["decrease_owner"] = function(self, minus_num)
-			self.owner = self.owner - minus_num
+		abspath = p,
+		dirmsg = d,
+		owner = o,
+		indent = i,
+		decrease_owner = function(self, n)
+			self.owner = self.owner - n
 		end,
-		["increase_owner"] = function(self, plus_num)
-			self.owner = self.owner + plus_num
-		end
+		increase_owner = function(self, n)
+			self.owner = self.owner + n
+		end,
 	}
 end
 
--- Repeats a string x times, then returns it concatenated into one string
-local function repeat_str(str, len)
-	-- Do NOT try to concat in a loop, it freezes micro...
-	-- instead, use a temporary table to hold values
-	local string_table = {}
-	for i = 1, len do
-		string_table[i] = str
-	end
-	-- Return the single string of repeated characters
-	return table.concat(string_table)
-end
-
--- A check for if a path is a dir
-local function is_dir(path)
-	-- Used for checking if dir
-	local golib_os = import("os")
-	-- Returns a FileInfo on the current file/path
-	local file_info, stat_error = golib_os.Stat(path)
-	-- Wrap in nil check for file/dirs without read permissions
-	if file_info ~= nil then
-		-- Returns true/false if it's a dir
-		return file_info:IsDir()
-	else
-		-- Couldn't stat the file/dir, usually because no read permissions
-		messenger:Error("Error checking if is dir: ", stat_error)
-		-- Nil since we can't read the path
-		return nil
-	end
-end
-
--- Returns a list of files (in the target dir) that are ignored by the VCS system (if exists)
--- aka this returns a list of gitignored files (but for whatever VCS is found)
-local function get_ignored_files(tar_dir)
-	-- True/false if the target dir returns a non-fatal error when checked with 'git status'
-	local function has_git()
-		local git_rp_results = RunShellCommand('git  -C "' .. tar_dir .. '" rev-parse --is-inside-work-tree')
-		return git_rp_results:match("^true%s*$")
-	end
-	local readout_results = {}
-	-- TODO: Support more than just Git, such as Mercurial or SVN
-	if has_git() then
-		-- If the dir is a git dir, get all ignored in the dir
-		local git_ls_results =
-			RunShellCommand('git -C "' .. tar_dir .. '" ls-files . --ignored --exclude-standard --others --directory')
-		-- Cut off the newline that is at the end of each result
-		for split_results in string.gmatch(git_ls_results, "([^\r\n]+)") do
-			-- git ls-files adds a trailing slash if it's a dir, so we remove it (if it is one)
-			readout_results[#readout_results + 1] =
-				(string.sub(split_results, -1) == "/" and string.sub(split_results, 1, -2) or split_results)
-		end
-	end
-
-	-- Make sure we return a table
-	return readout_results
-end
-
--- Returns the basename of a path (aka a name without leading path)
-local function get_basename(path)
-	if path == nil then
-		messenger:AddLog("Bad path passed to get_basename")
-		return nil
-	else
-		-- Get Go's path lib for a basename callback
-		local golib_path = import("filepath")
-		return golib_path.Base(path)
-	end
-end
-
--- Returns true/false if the file is a dotfile
-local function is_dotfile(file_name)
-	-- Check if the filename starts with a dot
-	if string.sub(file_name, 1, 1) == "." then
-		return true
-	else
-		return false
-	end
-end
-
--- Structures the output of the scanned directory content to be used in the scanlist table
--- This is useful for both initial creation of the tree, and when nesting with uncompress_target()
 local function get_scanlist(dir, ownership, indent_n)
-	local golib_ioutil = import("ioutil")
-	-- Gets a list of all the files in the current dir
-	local dir_scan, scan_error = golib_ioutil.ReadDir(dir)
-
-	-- dir_scan will be nil if the directory is read-protected (no permissions)
+	local dir_scan, err = os.ReadDir(dir)
 	if dir_scan == nil then
-		messenger:Error("Error scanning dir: ", scan_error)
+		micro.InfoBar():Error("Error scanning dir: ", tostring(err))
 		return nil
 	end
 
-	-- The list of files to be returned (and eventually put in the view)
 	local results = {}
 	local files = {}
 
-	local function get_results_object(file_name)
-		local abs_path = JoinPaths(dir, file_name)
-		-- Use "+" for dir's, "" for files
-		local dirmsg = (is_dir(abs_path) and "+" or "")
-		return new_listobj(abs_path, dirmsg, ownership, indent_n)
-	end
-
-	-- Save so we don't have to rerun GetOption a bunch
-	local show_dotfiles = GetOption("filemanager-showdotfiles")
-	local show_ignored = GetOption("filemanager-showignored")
-	local folders_first = GetOption("filemanager-foldersfirst")
-
-	-- The list of VCS-ignored files (if any)
-	-- Only bother getting ignored files if we're not showing ignored
-	local ignored_files = (not show_ignored and get_ignored_files(dir) or {})
-	-- True/false if the file is an ignored file
-	local function is_ignored_file(filename)
-		for i = 1, #ignored_files do
-			if ignored_files[i] == filename then
-				return true
-			end
-		end
-		return false
-	end
-
-	-- Hold the current scan's filename in most of the loops below
-	local filename
+	local show_dotfiles = config.GetGlobalOption("filemanager.showdotfiles")
+	local folders_first = config.GetGlobalOption("filemanager.foldersfirst")
 
 	for i = 1, #dir_scan do
-		local showfile = true
-		filename = dir_scan[i]:Name()
-		-- If we should not show dotfiles, and this is a dotfile, don't show
-		if not show_dotfiles and is_dotfile(filename) then
-			showfile = false
-		end
-		-- If we should not show ignored files, and this is an ignored file, don't show
-		if not show_ignored and is_ignored_file(filename) then
-			showfile = false
-		end
-		if showfile then
-			-- This file is good to show, proceed
-			if folders_first and not is_dir(JoinPaths(dir, filename)) then
-				-- If folders_first and this is a file, add it to (temporary) files
-				files[#files + 1] = get_results_object(filename)
+		local name = dir_scan[i]:Name()
+		local show = true
+		if not show_dotfiles and is_dotfile(name) then show = false end
+		if show then
+			local abspath = filepath.Join(dir, name)
+			local dirmsg = is_dir(abspath) and "+" or ""
+			local obj = new_listobj(abspath, dirmsg, ownership, indent_n)
+			if folders_first and dirmsg == "" then
+				files[#files + 1] = obj
 			else
-				-- Otherwise, add to results
-				results[#results + 1] = get_results_object(filename)
+				results[#results + 1] = obj
 			end
 		end
 	end
-	if #files > 0 then
-		-- Append any files to results, now that all folders have been added
-		-- files will be > 0 only if folders_first and there are files
-		for i = 1, #files do
-			results[#results + 1] = files[i]
-		end
+
+	for i = 1, #files do
+		results[#results + 1] = files[i]
 	end
 
-	-- Return the list of scanned files
 	return results
 end
 
--- A short "get y" for when acting on the scanlist
--- Needed since we don't store the first 3 visible indicies in scanlist
-local function get_safe_y(optional_y)
-	-- Default to 0 so we can check against and see if it's bad
-	local y = 0
-	-- Make the passed y optional
-	if optional_y == nil then
-		-- Default to cursor's Y loc if nothing was passed, instead of declaring another y
-		optional_y = tree_view.Buf.Cursor.Loc.Y
-	end
-	-- 0/1/2 would be the top "dir, separator, .." so check if it's past
-	if optional_y > 2 then
-		-- -2 to conform to our scanlist, since zero-based Go index & Lua's one-based
-		y = tree_view.Buf.Cursor.Loc.Y - 2
-	end
-	return y
-end
-
--- Joins the target dir's leading path to the passed name
-local function dirname_and_join(path, join_name)
-	-- The leading path to the dir we're in
-	local leading_path = DirectoryName(path)
-	-- Joins with OS-specific slashes
-	return JoinPaths(leading_path, join_name)
-end
-
--- Hightlights the line when you move the cursor up/down
-local function select_line(last_y)
-	-- Make last_y optional
-	if last_y ~= nil then
-		-- Don't let them move past ".." by checking the result first
-		if last_y > 1 then
-			-- If the last position was valid, move back to it
-			tree_view.Buf.Cursor.Loc.Y = last_y
-		end
-	elseif tree_view.Buf.Cursor.Loc.Y < 2 then
-		-- Put the cursor on the ".." if it's above it
-		tree_view.Buf.Cursor.Loc.Y = 2
-	end
-
-	-- Puts the cursor back in bounds (if it isn't) for safety
-	tree_view.Buf.Cursor:Relocate()
-
-	-- Makes sure the cursor is visible (if it isn't)
-	-- (false) means no callback
-	tree_view:Center(false)
-
-	-- Highlight the current line where the cursor is
-	tree_view.Buf.Cursor:SelectLine()
-end
-
--- Simple true/false if scanlist is currently empty
 local function scanlist_is_empty()
-	if next(scanlist) == nil then
-		return true
+	return next(scanlist) == nil
+end
+
+local function get_safe_y(optional_y)
+	if optional_y == nil then
+		if tree_view == nil then return 0 end
+		optional_y = tree_view.Cursor.Loc.Y
+	end
+	if optional_y > 2 then
+		return optional_y - 2
+	end
+	return 0
+end
+
+-- =============================================================================
+-- SELECTION (Multi-select)
+-- =============================================================================
+
+local function is_selected(abspath)
+	return selected[abspath] == true
+end
+
+local function toggle_select(abspath)
+	if selected[abspath] then
+		selected[abspath] = nil
 	else
-		return false
+		selected[abspath] = true
 	end
 end
+
+local function clear_selection()
+	selected = {}
+end
+
+local function get_selected_paths()
+	local paths = {}
+	-- If we have multi-select, use those
+	for path, _ in pairs(selected) do
+		paths[#paths + 1] = path
+	end
+	-- If nothing selected, use cursor
+	if #paths == 0 then
+		local y = get_safe_y()
+		if y > 0 and not scanlist_is_empty() then
+			paths[#paths + 1] = scanlist[y].abspath
+		end
+	end
+	return paths
+end
+
+local function select_count()
+	local n = 0
+	for _ in pairs(selected) do n = n + 1 end
+	return n
+end
+
+-- =============================================================================
+-- RENDERING
+-- =============================================================================
 
 local function refresh_view()
-	clear_messenger()
+	if tree_view == nil then return end
 
-	-- If it's less than 30, just use 30 for width. Don't want it too small
-	if tree_view.Width < 30 then
-		tree_view.Width = 30
-	end
+	local buf = tree_view.Buf
+	local tw = config.GetGlobalOption("filemanager.treewidth") or 30
 
-	-- Delete everything in the view/buffer
-	tree_view.Buf:remove(tree_view.Buf:Start(), tree_view.Buf:End())
+	local show_size = config.GetGlobalOption("filemanager.showsize")
+	local show_perms = config.GetGlobalOption("filemanager.showperms")
 
-	-- Insert the top 3 things that are always there
-	-- Current dir
-	tree_view.Buf:insert(Loc(0, 0), current_dir .. "\n")
-	-- An ASCII separator
-	tree_view.Buf:insert(Loc(0, 1), repeat_str("─", tree_view.Width) .. "\n")
-	-- The ".." and use a newline if there are things in the current dir
-	tree_view.Buf:insert(Loc(0, 2), (#scanlist > 0 and "..\n" or ".."))
+	-- Build the full content as a single string
+	local lines = {}
 
-	-- Holds the current basename of the path (purely for display)
-	local display_content
+	-- Header: current dir, separator, ..
+	lines[#lines + 1] = current_dir
+	lines[#lines + 1] = repeat_str("─", tw)
+	lines[#lines + 1] = ".."
 
-	-- NOTE: might want to not do all these concats in the loop, it can get slow
 	for i = 1, #scanlist do
-		-- The first 3 indicies are the dir/separator/"..", so skip them
-		if scanlist[i].dirmsg ~= "" then
-			-- Add the + or - to the left to signify if it's compressed or not
-			-- Add a forward slash to the right to signify it's a dir
-			display_content = scanlist[i].dirmsg .. " " .. get_basename(scanlist[i].abspath) .. "/"
+		local entry = scanlist[i]
+		local name = get_basename(entry.abspath)
+		local display = ""
+
+		-- Selection marker
+		local sel_marker = is_selected(entry.abspath) and "● " or ""
+
+		-- Metadata columns
+		local meta = ""
+		if show_size or show_perms then
+			local info, _ = os.Stat(entry.abspath)
+			if info ~= nil then
+				if show_perms then
+					meta = meta .. format_perms(info:Mode()) .. " "
+				end
+				if show_size then
+					if not info:IsDir() then
+						meta = meta .. format_size(info:Size()) .. " "
+					else
+						meta = meta .. "     "
+					end
+				end
+			end
+		end
+
+		-- Build display line
+		if entry.dirmsg ~= "" then
+			display = sel_marker .. entry.dirmsg .. " " .. name .. "/"
 		else
-			-- Use the basename from the full path for display
-			-- Two spaces to align with any directories, instead of being "off"
-			display_content = "  " .. get_basename(scanlist[i].abspath)
+			display = sel_marker .. "  " .. name
 		end
 
-		if scanlist[i].owner > 0 then
-			-- Add a space and repeat it * the indent number
-			display_content = repeat_str(" ", 2 * scanlist[i].indent) .. display_content
+		if meta ~= "" then
+			display = display .. "  " .. meta
 		end
 
-		-- Newlines are needed for all inserts except the last
-		-- If you insert a newline on the last, it leaves a blank spot at the bottom
-		if i < #scanlist then
-			display_content = display_content .. "\n"
+		-- Indentation
+		if entry.owner > 0 then
+			display = repeat_str("  ", entry.indent) .. display
 		end
 
-		-- Insert line-by-line to avoid out-of-bounds on big folders
-		-- +2 so we skip the 0/1/2 positions that hold the top dir/separator/..
-		tree_view.Buf:insert(Loc(0, i + 2), display_content)
+		lines[#lines + 1] = display
 	end
 
-	-- Resizes all views after messing with ours
-	tabs[curTab + 1]:Resize()
+	-- Replace entire buffer content at once
+	local content = table.concat(lines, "\n")
+	local numlines = buf:LinesNum()
+	local lastline = buf:Line(numlines - 1)
+	local lastlen = #lastline
+
+	buf.EventHandler:Remove(buffer.Loc(0, 0), buffer.Loc(lastlen, numlines - 1))
+	buf.EventHandler:Insert(buffer.Loc(0, 0), content)
+
+	-- Resize
+	if micro.CurTab() ~= nil then
+		micro.CurTab():Resize()
+	end
 end
 
--- Moves the cursor to the ".." in tree_view
-local function move_cursor_top()
-	-- 2 is the position of the ".."
-	tree_view.Buf.Cursor.Loc.Y = 2
+local function select_line(last_y)
+	if tree_view == nil then return end
+	if last_y ~= nil then
+		if last_y > 1 then
+			tree_view.Cursor.Loc.Y = last_y
+		end
+	elseif tree_view.Cursor.Loc.Y < 2 then
+		tree_view.Cursor.Loc.Y = 2
+	end
+	tree_view.Cursor:Relocate()
+	tree_view.Cursor:SelectLine()
+end
 
-	-- select the line after moving
+local function move_cursor_top()
+	if tree_view == nil then return end
+	tree_view.Cursor.Loc.Y = 2
 	select_line()
 end
 
 local function refresh_and_select()
-	-- Save the cursor position before messing with the view..
-	-- because changing contents in the view causes the Y loc to move
-	local last_y = tree_view.Buf.Cursor.Loc.Y
-	-- Actually refresh
+	local last_y = nil
+	if tree_view ~= nil then
+		last_y = tree_view.Cursor.Loc.Y
+	end
 	refresh_view()
-	-- Moves the cursor back to it's original position
 	select_line(last_y)
 end
 
--- Find everything nested under the target, and remove it from the scanlist
+-- =============================================================================
+-- DIRECTORY OPERATIONS
+-- =============================================================================
+
 local function compress_target(y, delete_y)
-	-- Can't compress the top stuff, or if there's nothing there, so exit early
-	if y == 0 or scanlist_is_empty() then
-		return
-	end
-	-- Check if the target is a dir, since files don't have anything to compress
-	-- Also make sure it's actually an uncompressed dir by checking the gutter message
+	if y == 0 or scanlist_is_empty() then return end
+
 	if scanlist[y].dirmsg == "-" then
-		local target_index, delete_index
-		-- Add the original target y to stuff to delete
-		local delete_under = {[1] = y}
+		local delete_under = { y }
 		local new_table = {}
 		local del_count = 0
-		-- Loop through the whole table, looking for nested content, or stuff with ownership == y...
-		-- and delete matches. y+1 because we want to start under y, without actually touching y itself.
+
 		for i = 1, #scanlist do
-			delete_index = false
-			-- Don't run on y, since we don't always delete y
+			local delete_index = false
 			if i ~= y then
-				-- On each loop, check if the ownership matches
 				for x = 1, #delete_under do
-					-- Check for something belonging to a thing to delete
 					if scanlist[i].owner == delete_under[x] then
-						-- Delete the target if it has an ownership to our delete target
 						delete_index = true
-						-- Keep count of total deleted (can't use #delete_under because it's for deleted dir count)
 						del_count = del_count + 1
-						-- Check if an uncompressed dir
 						if scanlist[i].dirmsg == "-" then
-							-- Add the index to stuff to delete, since it holds nested content
 							delete_under[#delete_under + 1] = i
 						end
-						-- See if we're on the "deepest" nested content
 						if scanlist[i].indent == highest_visible_indent and scanlist[i].indent > 0 then
-							-- Save the lower indent, since we're minimizing/deleting nested dirs
 							highest_visible_indent = highest_visible_indent - 1
 						end
-						-- Nothing else to do, so break this inner loop
 						break
 					end
 				end
 			end
 			if not delete_index then
-				-- Save the index in our new table
 				new_table[#new_table + 1] = scanlist[i]
 			end
 		end
@@ -401,468 +415,609 @@ local function compress_target(y, delete_y)
 		scanlist = new_table
 
 		if del_count > 0 then
-			-- Ownership adjusting since we're deleting an index
 			for i = y + 1, #scanlist do
-				-- Don't touch root file/dirs
 				if scanlist[i].owner > y then
-					-- Minus ownership, on everything below i, the number deleted
 					scanlist[i]:decrease_owner(del_count)
 				end
 			end
 		end
 
-		-- If not deleting, then update the gutter message to be + to signify compressed
 		if not delete_y then
-			-- Update the dir message
 			scanlist[y].dirmsg = "+"
 		end
-	elseif GetOption("filemanager-compressparent") and not delete_y then
+	elseif config.GetGlobalOption("filemanager.compressparent") and not delete_y then
 		goto_parent_dir()
-		-- Prevent a pointless refresh of the view
 		return
 	end
 
-	-- Put outside check above because we call this to delete targets as well
 	if delete_y then
 		local second_table = {}
-		-- Quickly remove y
 		for i = 1, #scanlist do
 			if i == y then
-				-- Reduce everything's ownership by 1 after y
 				for x = i + 1, #scanlist do
-					-- Don't touch root file/dirs
 					if scanlist[x].owner > y then
-						-- Minus 1 since we're just deleting y
 						scanlist[x]:decrease_owner(1)
 					end
 				end
 			else
-				-- Put everything but y into the temporary table
 				second_table[#second_table + 1] = scanlist[i]
 			end
 		end
-		-- Put everything (but y) back into scanlist, with adjusted ownership values
 		scanlist = second_table
-	end
-
-	if tree_view.Width > (30 + highest_visible_indent) then
-		-- Shave off some width
-		tree_view.Width = 30 + highest_visible_indent
 	end
 
 	refresh_and_select()
 end
 
--- Prompts the user for deletion of a file/dir when triggered
--- Not local so Micro can access it
-function prompt_delete_at_cursor()
-	local y = get_safe_y()
-	-- Don't let them delete the top 3 index dir/separator/..
-	if y == 0 or scanlist_is_empty() then
-		messenger:Error("You can't delete that")
-		-- Exit early if there's nothing to delete
-		return
-	end
+local function uncompress_target(y)
+	if y == 0 or scanlist_is_empty() then return end
+	if scanlist[y].dirmsg ~= "+" then return end
 
-	local yes_del, no_del =
-		messenger:YesNoPrompt(
-		"Do you want to delete the " .. (scanlist[y].dirmsg ~= "" and "dir" or "file") .. ' "' .. scanlist[y].abspath .. '"? '
-	)
-
-	if yes_del and not no_del then
-		-- Use Go's os.Remove to delete the file
-		local go_os = import("os")
-		-- Delete the target (if its a dir then the children too)
-		local remove_log = go_os.RemoveAll(scanlist[y].abspath)
-		if remove_log == nil then
-			messenger:Message("Filemanager deleted: ", scanlist[y].abspath)
-			-- Remove the target (and all nested) from scanlist[y + 1]
-			-- true to delete y
-			compress_target(get_safe_y(), true)
-		else
-			messenger:Error("Failed deleting file/dir: ", remove_log)
+	local scan_results = get_scanlist(scanlist[y].abspath, y, scanlist[y].indent + 1)
+	if scan_results ~= nil and #scan_results > 0 then
+		local new_table = {}
+		for i = 1, #scanlist do
+			new_table[#new_table + 1] = scanlist[i]
+			if i == y then
+				for x = 1, #scan_results do
+					new_table[#new_table + 1] = scan_results[x]
+				end
+				for inner_i = y + 1, #scanlist do
+					if scanlist[inner_i].owner > y then
+						scanlist[inner_i]:increase_owner(#scan_results)
+					end
+				end
+			end
 		end
-	else
-		messenger:Message("Nothing was deleted")
+		scanlist = new_table
 	end
+
+	scanlist[y].dirmsg = "-"
+
+	if scan_results ~= nil and #scan_results > 0 then
+		if scanlist[y].indent > highest_visible_indent then
+			highest_visible_indent = scanlist[y].indent
+		end
+	end
+
+	refresh_and_select()
 end
 
--- Changes the current dir in the top of the tree..
--- then scans that dir, and prints it to the view
 local function update_current_dir(path)
-	-- Clear the highest since this is a full refresh
 	highest_visible_indent = 0
-	-- Set the width back to 30
-	tree_view.Width = 30
-	-- Update the current dir to the new path
 	current_dir = path
 
-	-- Get the current working dir's files into our list of files
-	-- 0 ownership because this is a scan of the base dir
-	-- 0 indent because this is the base dir
+	-- Refresh git status for the new dir
+
+
 	local scan_results = get_scanlist(path, 0, 0)
-	-- Safety check with not-nil
 	if scan_results ~= nil then
-		-- Put in the new scan stuff
 		scanlist = scan_results
 	else
-		-- If nil, just empty it
 		scanlist = {}
 	end
 
 	refresh_view()
-	-- Since we're going into a new dir, move cursor to the ".." by default
 	move_cursor_top()
 end
 
--- (Tries to) go back one "step" from the current directory
 local function go_back_dir()
-	-- Use Micro's dirname to get everything but the current dir's path
-	local one_back_dir = DirectoryName(current_dir)
-	-- Try opening, assuming they aren't at "root", by checking if it matches last dir
-	if one_back_dir ~= current_dir then
-		-- If DirectoryName returns different, then they can move back..
-		-- so we update the current dir and refresh
-		update_current_dir(one_back_dir)
+	local one_back = filepath.Dir(current_dir)
+	if one_back ~= current_dir then
+		update_current_dir(one_back)
 	end
 end
 
--- Tries to open the current index
--- If it's the top dir indicator, or separator, nothing happens
--- If it's ".." then it tries to go back a dir
--- If it's a dir then it moves into the dir and refreshes
--- If it's actually a file, open it in a new vsplit
--- THIS EXPECTS ZERO-BASED Y
+-- =============================================================================
+-- FILE OPENING
+-- =============================================================================
+
 local function try_open_at_y(y)
-	-- 2 is the zero-based index of ".."
 	if y == 2 then
 		go_back_dir()
 	elseif y > 2 and not scanlist_is_empty() then
-		-- -2 to conform to our scanlist "missing" first 3 indicies
-		y = y - 2
-		if scanlist[y].dirmsg ~= "" then
-			-- if passed path is a directory, update the current dir to be one deeper..
-			update_current_dir(scanlist[y].abspath)
+		local idx = y - 2
+		if scanlist[idx].dirmsg ~= "" then
+			update_current_dir(scanlist[idx].abspath)
 		else
-			-- If it's a file, then open it
-			messenger:Message("Filemanager opened ", scanlist[y].abspath)
-			-- Opens the absolute path in new vertical view
-			CurView():VSplitIndex(NewBufferFromFile(scanlist[y].abspath), 1)
-			-- Resizes all views after opening a file
-			tabs[curTab + 1]:Resize()
+			-- Set cursor and highlight on the correct line BEFORE switching panes
+			tree_view.Cursor.Loc.Y = y
+			tree_view.Cursor.Loc.X = 0
+			tree_view.Cursor:Relocate()
+			tree_view.Cursor:SelectLine()
+
+			local buf, _ = buffer.NewBufferFromFile(scanlist[idx].abspath)
+			-- Switch to the editor pane and open file there
+			tree_view:NextSplit()
+			micro.CurPane():OpenBuffer(buf)
 		end
-	else
-		messenger:Error("Can't open that")
 	end
 end
 
--- Opens the dir's contents nested under itself
-local function uncompress_target(y)
-	-- Exit early if on the top 3 non-list items
-	if y == 0 or scanlist_is_empty() then
+local function try_open_in_tab(y)
+	if y > 2 and not scanlist_is_empty() then
+		local idx = y - 2
+		if scanlist[idx].dirmsg == "" then
+			local buf, _ = buffer.NewBufferFromFile(scanlist[idx].abspath)
+			micro.CurPane():HSplitIndex(buf, true)
+		end
+	end
+end
+
+-- =============================================================================
+-- FILE OPERATIONS
+-- =============================================================================
+
+local function trash_file(path)
+	if is_macos() then
+		-- macOS: use mv to ~/.Trash
+		local name = get_basename(path)
+		local trash_path = filepath.Join(os.Getenv("HOME"), ".Trash", name)
+		-- Handle name collision in trash
+		if path_exists(trash_path) then
+			local ts = tostring(os.Getenv("EPOCHREALTIME") or math.random(10000, 99999))
+			trash_path = trash_path .. "." .. ts
+		end
+		local err = os.Rename(path, trash_path)
+		return err
+	else
+		-- Linux: try trash-cli, fall back to XDG trash
+		local out, err = shell.RunCommand('trash-put "' .. path .. '"')
+		if err ~= nil then
+			-- Fallback: try gio trash
+			out, err = shell.RunCommand('gio trash "' .. path .. '"')
+		end
+		if err ~= nil then
+			return err
+		end
+		return nil
+	end
+end
+
+function prompt_delete_at_cursor(bp, args)
+	if tree_view == nil then return end
+	local paths = get_selected_paths()
+	if #paths == 0 then
+		micro.InfoBar():Error("Nothing to delete")
 		return
 	end
-	-- Only uncompress if it's a dir and it's not already uncompressed
-	if scanlist[y].dirmsg == "+" then
-		-- Get a new scanlist with results from the scan in the target dir
-		local scan_results = get_scanlist(scanlist[y].abspath, y, scanlist[y].indent + 1)
-		-- Don't run any of this if there's nothing in the dir we scanned, pointless
-		if scan_results ~= nil then
-			-- Will hold all the old values + new scan results
-			local new_table = {}
-			-- By not inserting in-place, some unexpected results can be avoided
-			-- Also, table.insert actually moves values up (???) instead of down
-			for i = 1, #scanlist do
-				-- Put the current val into our new table
-				new_table[#new_table + 1] = scanlist[i]
-				if i == y then
-					-- Fill in the scan results under y
-					for x = 1, #scan_results do
-						new_table[#new_table + 1] = scan_results[x]
-					end
-					-- Basically "moving down" everything below y, so ownership needs to increase on everything
-					for inner_i = y + 1, #scanlist do
-						-- When root not pushed by inserting, don't change its ownership
-						-- This also has a dual-purpose to make it not effect root file/dirs
-						-- since y is always >= 3
-						if scanlist[inner_i].owner > y then
-							-- Increase each indicies ownership by the number of scan results inserted
-							scanlist[inner_i]:increase_owner(#scan_results)
-						end
+
+	local use_trash = config.GetGlobalOption("filemanager.trashdefault")
+	local action_word = use_trash and "trash" or "delete"
+	local msg = "Do you want to " .. action_word .. " " .. #paths .. " item(s)? "
+
+	micro.InfoBar():YNPrompt(msg, function(yes, cancelled)
+		if yes and not cancelled then
+			for _, path in ipairs(paths) do
+				local err
+				if use_trash then
+					err = trash_file(path)
+				else
+					err = os.RemoveAll(path)
+				end
+				if err ~= nil then
+					micro.InfoBar():Error("Failed to " .. action_word .. ": ", tostring(err))
+					return
+				end
+			end
+			clear_selection()
+			micro.InfoBar():Message(action_word .. "d " .. #paths .. " item(s)")
+			-- Remove from scanlist
+			for _, path in ipairs(paths) do
+				for i = 1, #scanlist do
+					if scanlist[i] ~= nil and scanlist[i].abspath == path then
+						compress_target(i, true)
+						break
 					end
 				end
 			end
-
-			-- Update our scanlist with the new values
-			scanlist = new_table
 		end
+	end)
+end
 
-		-- Change to minus to signify it's uncompressed
-		scanlist[y].dirmsg = "-"
+function force_delete_at_cursor(bp, args)
+	if tree_view == nil then return end
+	local paths = get_selected_paths()
+	if #paths == 0 then
+		micro.InfoBar():Error("Nothing to delete")
+		return
+	end
 
-		-- Check if we actually need to resize, or if we're nesting at the same indent
-		-- Also check if there's anything in the dir, as we don't need to expand on an empty dir
-		if scan_results ~= nil then
-			if scanlist[y].indent > highest_visible_indent and #scan_results >= 1 then
-				-- Save the new highest indent
-				highest_visible_indent = scanlist[y].indent
-				-- Increase the width to fit the new nested content
-				tree_view.Width = tree_view.Width + scanlist[y].indent
+	micro.InfoBar():YNPrompt("PERMANENTLY delete " .. #paths .. " item(s)? ", function(yes, cancelled)
+		if yes and not cancelled then
+			for _, path in ipairs(paths) do
+				local err = os.RemoveAll(path)
+				if err ~= nil then
+					micro.InfoBar():Error("Failed to delete: ", tostring(err))
+					return
+				end
+			end
+			clear_selection()
+			micro.InfoBar():Message("Deleted " .. #paths .. " item(s)")
+			for _, path in ipairs(paths) do
+				for i = 1, #scanlist do
+					if scanlist[i] ~= nil and scanlist[i].abspath == path then
+						compress_target(i, true)
+						break
+					end
+				end
 			end
 		end
-
-		refresh_and_select()
-	end
+	end)
 end
 
--- Stat a path to check if it exists, returning true/false
-local function path_exists(path)
-	local go_os = import("os")
-	-- Stat the file/dir path we created
-	-- file_stat should be non-nil, and stat_err should be nil on success
-	local file_stat, stat_err = go_os.Stat(path)
-	-- Check if what we tried to create exists
-	if stat_err ~= nil then
-		-- true/false if the file/dir exists
-		return go_os.IsExist(stat_err)
-	elseif file_stat ~= nil then
-		-- Assume it exists if no errors
-		return true
+function rename_at_cursor(bp, args)
+	if micro.CurPane() ~= tree_view then
+		micro.InfoBar():Message("Rename only works in the tree!")
+		return
 	end
-	return false
-end
-
--- Prompts for a new name, then renames the file/dir at the cursor's position
--- Not local so Micro can use it
-function rename_at_cursor(new_name)
-	if CurView() ~= tree_view then
-		messenger:Message("Rename only works with the cursor in the tree!")
+	if args == nil or #args < 1 then
+		micro.InfoBar():Error('Usage: rename <newname>')
 		return
 	end
 
-	-- Safety check they actually passed a name
-	if new_name == nil then
-		messenger:Error('When using "rename" you need to input a new name')
-		return
-	end
-
-	-- +1 since Go uses zero-based indices
 	local y = get_safe_y()
-	-- Check if they're trying to rename the top stuff
 	if y == 0 then
-		-- Error since they tried to rename the top stuff
-		messenger:Message("You can't rename that!")
+		micro.InfoBar():Error("Can't rename that!")
 		return
 	end
 
-	-- The old file/dir's path
 	local old_path = scanlist[y].abspath
-	-- Join the path into their supplied rename, so that we have an absolute path
-	local new_path = dirname_and_join(old_path, new_name)
-	-- Use Go's os package for renaming the file/dir
-	local golib_os = import("os")
-	-- Actually rename the file
-	local log_out = golib_os.Rename(old_path, new_path)
-	-- Output the log, if any, of the rename
-	if log_out ~= nil then
-		messenger:AddLog("Rename log: ", log_out)
-	end
-
-	-- Check if the rename worked
-	if not path_exists(new_path) then
-		messenger:Error("Path doesn't exist after rename!")
+	local new_path = dirname_and_join(old_path, args[1])
+	local err = os.Rename(old_path, new_path)
+	if err ~= nil then
+		micro.InfoBar():Error("Rename failed: ", tostring(err))
 		return
 	end
 
-	-- NOTE: doesn't alphabetically sort after refresh, but it probably should
-	-- Replace the old path with the new path
+	if not path_exists(new_path) then
+		micro.InfoBar():Error("Path doesn't exist after rename!")
+		return
+	end
+
 	scanlist[y].abspath = new_path
-	-- Refresh the tree with our new name
 	refresh_and_select()
+	micro.InfoBar():Message("Renamed to: ", get_basename(new_path))
 end
 
--- Prompts the user for the file/dir name, then creates the file/dir using Go's os package
-local function create_filedir(filedir_name, make_dir)
-	if CurView() ~= tree_view then
-		messenger:Message("You can't create a file/dir if your cursor isn't in the tree!")
+local function create_filedir(name, make_dir)
+	if micro.CurPane() ~= tree_view then
+		micro.InfoBar():Message("Cursor must be in the tree!")
+		return
+	end
+	if name == nil then
+		micro.InfoBar():Error("You need to provide a name!")
 		return
 	end
 
-	-- Safety check they passed a name
-	if filedir_name == nil then
-		messenger:Error('You need to input a name when using "touch" or "mkdir"!')
-		return
-	end
-
-	-- The target they're trying to create on top of/in/at/whatever
 	local y = get_safe_y()
-	-- Holds the path passed to Go for the eventual new file/dir
 	local filedir_path
-	-- A true/false if scanlist is empty
-	local scanlist_empty = scanlist_is_empty()
+	local empty = scanlist_is_empty()
 
-	-- Check there's actually anything in the list, and that they're not on the ".."
-	if not scanlist_empty and y ~= 0 then
-		-- If they're inserting on a folder, don't strip its path
+	if not empty and y ~= 0 then
 		if scanlist[y].dirmsg ~= "" then
-			-- Join our new file/dir onto the dir
-			filedir_path = JoinPaths(scanlist[y].abspath, filedir_name)
+			filedir_path = filepath.Join(scanlist[y].abspath, name)
 		else
-			-- The current index is a file, so strip its name and join ours onto it
-			filedir_path = dirname_and_join(scanlist[y].abspath, filedir_name)
+			filedir_path = dirname_and_join(scanlist[y].abspath, name)
 		end
 	else
-		-- if nothing in the list, or cursor is on top of "..", use the current dir
-		filedir_path = JoinPaths(current_dir, filedir_name)
+		filedir_path = filepath.Join(current_dir, name)
 	end
 
-	-- Check if the name is already taken by a file/dir
 	if path_exists(filedir_path) then
-		messenger:Error("You can't create a file/dir with a pre-existing name")
+		micro.InfoBar():Error("A file/dir with that name already exists")
 		return
 	end
 
-	-- Use Go's os package for creating the files
-	local golib_os = import("os")
-	-- Create the dir or file
 	if make_dir then
-		-- Creates the dir
-		golib_os.Mkdir(filedir_path, golib_os.ModePerm)
-		messenger:AddLog("Filemanager created directory: " .. filedir_path)
+		os.Mkdir(filedir_path, os.ModePerm)
 	else
-		-- Creates the file
-		golib_os.Create(filedir_path)
-		messenger:AddLog("Filemanager created file: " .. filedir_path)
+		local f, err = os.Create(filedir_path)
+		if f ~= nil then f:Close() end
 	end
 
-	-- If the file we tried to make doesn't exist, fail
 	if not path_exists(filedir_path) then
-		messenger:Error("The file/dir creation failed")
-
+		micro.InfoBar():Error("Creation failed")
 		return
 	end
 
-	-- Creates a sort of default object, to be modified below
-	-- If creating a dir, use a "+"
-	local new_filedir = new_listobj(filedir_path, (make_dir and "+" or ""), 0, 0)
-
-	-- Refresh with our new value(s)
+	local new_obj = new_listobj(filedir_path, (make_dir and "+" or ""), 0, 0)
 	local last_y
 
-	-- Only insert to scanlist if not created into a compressed dir, since it'd be hidden if it was
-	-- Wrap the below checks so a y=0 doesn't break something
-	if not scanlist_empty and y ~= 0 then
-		-- +1 so it's highlighting the new file/dir
-		last_y = tree_view.Buf.Cursor.Loc.Y + 1
-
-		-- Only actually add the object to the list if it's not created on an uncompressed folder
+	if not empty and y ~= 0 then
+		last_y = tree_view.Cursor.Loc.Y + 1
 		if scanlist[y].dirmsg == "+" then
-			-- Exit early, since it was created into an uncompressed folder
-
-			return
+			return  -- Created inside compressed dir, hidden
 		elseif scanlist[y].dirmsg == "-" then
-			-- Check if created on top of an uncompressed folder
-			-- Change ownership to the folder it was created on top of..
-			-- otherwise, the ownership would be incorrect
-			new_filedir.owner = y
-			-- We insert under the folder, so increment the indent
-			new_filedir.indent = scanlist[y].indent + 1
+			new_obj.owner = y
+			new_obj.indent = scanlist[y].indent + 1
 		else
-			-- This triggers if the cursor is on top of a file...
-			-- so we copy the properties of it
-			new_filedir.owner = scanlist[y].owner
-			new_filedir.indent = scanlist[y].indent
+			new_obj.owner = scanlist[y].owner
+			new_obj.indent = scanlist[y].indent
 		end
 
-		-- A temporary table for adding our new object, and manipulation
 		local new_table = {}
-		-- Insert the new file/dir, and update ownership of everything below it
 		for i = 1, #scanlist do
-			-- Don't use i as index, as it will be off by one on the next pass after below "i == y"
 			new_table[#new_table + 1] = scanlist[i]
 			if i == y then
-				-- Insert our new file/dir (below the last item)
-				new_table[#new_table + 1] = new_filedir
-				-- Increase ownership of everything below it, since we're inserting
-				-- Basically "moving down" everything below y, so ownership needs to increase on everything
+				new_table[#new_table + 1] = new_obj
 				for inner_i = y + 1, #scanlist do
-					-- When root not pushed by inserting, don't change its ownership
-					-- This also has a dual-purpose to make it not effect root file/dirs
-					-- since y is always >= 3
 					if scanlist[inner_i].owner > y then
-						-- Increase each indicies ownership by 1 since we're only inserting 1 file/dir
 						scanlist[inner_i]:increase_owner(1)
 					end
 				end
 			end
 		end
-		-- Update the scanlist with the new object & updated ownerships
 		scanlist = new_table
 	else
-		-- The scanlist is empty (or cursor is on ".."), so we add on our new file/dir at the bottom
-		scanlist[#scanlist + 1] = new_filedir
-		-- Add current position so it takes into account where we are
-		last_y = #scanlist + tree_view.Buf.Cursor.Loc.Y
+		scanlist[#scanlist + 1] = new_obj
+		last_y = #scanlist + 2
 	end
 
 	refresh_view()
 	select_line(last_y)
+	micro.InfoBar():Message("Created: ", name)
 end
 
--- Triggered with "touch filename"
-function new_file(input_name)
-	-- False because not a dir
-	create_filedir(input_name, false)
+function new_file(bp, args)
+	if args == nil or #args < 1 then
+		micro.InfoBar():Error('Usage: touch <filename>')
+		return
+	end
+	create_filedir(args[1], false)
 end
 
--- Triggered with "mkdir dirname"
-function new_dir(input_name)
-	-- True because dir
-	create_filedir(input_name, true)
+function new_dir(bp, args)
+	if args == nil or #args < 1 then
+		micro.InfoBar():Error('Usage: mkdir <dirname>')
+		return
+	end
+	create_filedir(args[1], true)
 end
 
--- open_tree setup's the view
-local function open_tree()
-	-- Open a new Vsplit (on the very left)
-	CurView():VSplitIndex(NewBuffer("", "filemanager"), 0)
-	-- Save the new view so we can access it later
-	tree_view = CurView()
+-- =============================================================================
+-- COPY / CUT / PASTE
+-- =============================================================================
 
-	-- Set the width of tree_view to 30% & lock it
-	tree_view.Width = 30
-	tree_view.LockWidth = true
-	-- Set the type to unsavable (A "vtScratch" ViewType)
-	tree_view.Type.Kind = 2
-	tree_view.Type.Readonly = true
-	tree_view.Type.Scratch = true
-
-	-- Set the various display settings, but only on our view (by using SetLocalOption instead of SetOption)
-	-- NOTE: Micro requires the true/false to be a string
-	-- Softwrap long strings (the file/dir paths)
-	SetLocalOption("softwrap", "true", tree_view)
-	-- No line numbering
-	SetLocalOption("ruler", "false", tree_view)
-	-- Is this needed with new non-savable settings from being "vtLog"?
-	SetLocalOption("autosave", "false", tree_view)
-	-- Don't show the statusline to differentiate the view from normal views
-	SetLocalOption("statusline", "false", tree_view)
-	SetLocalOption("scrollbar", "false", tree_view)
-
-	-- Fill the scanlist, and then print its contents to tree_view
-	update_current_dir(WorkingDirectory())
+function copy_at_cursor(bp, args)
+	local paths = get_selected_paths()
+	if #paths == 0 then
+		micro.InfoBar():Error("Nothing to copy")
+		return
+	end
+	clipboard.paths = paths
+	clipboard.mode = "copy"
+	micro.InfoBar():Message("Copied " .. #paths .. " item(s)")
 end
 
--- close_tree will close the tree plugin view and release memory.
-local function close_tree()
-	if tree_view ~= nil then
-		tree_view:Quit(false)
-		tree_view = nil
-		clear_messenger()
+function cut_at_cursor(bp, args)
+	local paths = get_selected_paths()
+	if #paths == 0 then
+		micro.InfoBar():Error("Nothing to cut")
+		return
+	end
+	clipboard.paths = paths
+	clipboard.mode = "cut"
+	micro.InfoBar():Message("Cut " .. #paths .. " item(s)")
+end
+
+function paste_clipboard(bp, args)
+	if clipboard.mode == nil or #clipboard.paths == 0 then
+		micro.InfoBar():Error("Nothing in clipboard")
+		return
+	end
+
+	-- Determine target directory
+	local target_dir = current_dir
+	local y = get_safe_y()
+	if y > 0 and not scanlist_is_empty() then
+		if scanlist[y].dirmsg ~= "" then
+			target_dir = scanlist[y].abspath
+		else
+			target_dir = filepath.Dir(scanlist[y].abspath)
+		end
+	end
+
+	for _, src in ipairs(clipboard.paths) do
+		local name = get_basename(src)
+		local dest = filepath.Join(target_dir, name)
+
+		if clipboard.mode == "copy" then
+			-- Use cp command for recursive copy
+			local _, err = shell.RunCommand('cp -r "' .. src .. '" "' .. dest .. '"')
+			if err ~= nil then
+				micro.InfoBar():Error("Copy failed: ", tostring(err))
+				return
+			end
+		elseif clipboard.mode == "cut" then
+			local err = os.Rename(src, dest)
+			if err ~= nil then
+				-- Cross-device move: cp then rm
+				local _, cp_err = shell.RunCommand('cp -r "' .. src .. '" "' .. dest .. '"')
+				if cp_err ~= nil then
+					micro.InfoBar():Error("Move failed: ", tostring(cp_err))
+					return
+				end
+				os.RemoveAll(src)
+			end
+		end
+	end
+
+	local count = #clipboard.paths
+	local action = clipboard.mode == "copy" and "Pasted" or "Moved"
+	if clipboard.mode == "cut" then
+		clipboard = { paths = {}, mode = nil }
+	end
+	clear_selection()
+
+	-- Refresh the tree
+	update_current_dir(current_dir)
+	micro.InfoBar():Message(action .. " " .. count .. " item(s)")
+end
+
+-- =============================================================================
+-- BOOKMARKS
+-- =============================================================================
+
+local bookmarks_file = ""
+
+local function get_bookmarks_path()
+	if bookmarks_file == "" then
+		local config_dir = config.ConfigDir
+		bookmarks_file = filepath.Join(config_dir, "filemanager-bookmarks.txt")
+	end
+	return bookmarks_file
+end
+
+local function load_bookmarks()
+	bookmarks = {}
+	local path = get_bookmarks_path()
+	if not path_exists(path) then return end
+	local f, err = os.Open(path)
+	if f == nil then return end
+	-- Read line by line using a simple approach
+	local content_bytes, _ = import("io/ioutil").ReadAll(f)
+	f:Close()
+	if content_bytes == nil then return end
+	local content = tostring(content_bytes)
+	for line in string.gmatch(content, "([^\r\n]+)") do
+		if #line > 0 then
+			bookmarks[#bookmarks + 1] = line
+		end
 	end
 end
 
--- toggle_tree will toggle the tree view visible (create) and hide (delete).
-function toggle_tree()
+local function save_bookmarks()
+	local path = get_bookmarks_path()
+	local content = table.concat(bookmarks, "\n")
+	local f, err = os.Create(path)
+	if f == nil then
+		micro.InfoBar():Error("Can't save bookmarks: ", tostring(err))
+		return
+	end
+	f:Write(content)
+	f:Close()
+end
+
+function bookmark_current_dir(bp, args)
+	load_bookmarks()
+	-- Check if already bookmarked
+	for _, bm in ipairs(bookmarks) do
+		if bm == current_dir then
+			micro.InfoBar():Message("Already bookmarked: ", current_dir)
+			return
+		end
+	end
+	bookmarks[#bookmarks + 1] = current_dir
+	save_bookmarks()
+	micro.InfoBar():Message("Bookmarked: ", current_dir)
+end
+
+function open_bookmarks(bp, args)
+	load_bookmarks()
+	if #bookmarks == 0 then
+		micro.InfoBar():Message("No bookmarks saved")
+		return
+	end
+	-- Display bookmarks in the info bar as a numbered list
+	local msg = "Bookmarks: "
+	for i, bm in ipairs(bookmarks) do
+		msg = msg .. i .. "=" .. bm .. " "
+	end
+	micro.InfoBar():Message(msg)
+	-- TODO: When micro supports interactive selection, use that
+end
+
+-- =============================================================================
+-- SEARCH
+-- =============================================================================
+
+local function do_search(query)
+	search_matches = {}
+	search_query = query
+	if query == "" then return end
+
+	local lower_query = string.lower(query)
+	for i = 1, #scanlist do
+		local name = string.lower(get_basename(scanlist[i].abspath))
+		if string.find(name, lower_query, 1, true) then
+			search_matches[#search_matches + 1] = i
+		end
+	end
+	search_index = 0
+end
+
+local function jump_to_next_match()
+	if #search_matches == 0 then
+		micro.InfoBar():Message("No matches")
+		return
+	end
+	search_index = search_index + 1
+	if search_index > #search_matches then
+		search_index = 1
+	end
+	local idx = search_matches[search_index]
+	tree_view.Cursor.Loc.Y = idx + 2
+	select_line()
+	micro.InfoBar():Message("Match " .. search_index .. "/" .. #search_matches)
+end
+
+local function jump_to_prev_match()
+	if #search_matches == 0 then
+		micro.InfoBar():Message("No matches")
+		return
+	end
+	search_index = search_index - 1
+	if search_index < 1 then
+		search_index = #search_matches
+	end
+	local idx = search_matches[search_index]
+	tree_view.Cursor.Loc.Y = idx + 2
+	select_line()
+	micro.InfoBar():Message("Match " .. search_index .. "/" .. #search_matches)
+end
+
+-- =============================================================================
+-- TREE OPEN / CLOSE / TOGGLE
+-- =============================================================================
+
+local function open_tree()
+	local wd = get_working_dir()
+	if wd == nil or wd == "" then wd = "." end
+	current_dir = wd
+
+	local buf = buffer.NewBuffer("", "filemanager")
+	micro.CurPane():VSplitIndex(buf, false)
+	tree_view = micro.CurPane()
+
+	local tw = config.GetGlobalOption("filemanager.treewidth") or 30
+
+	-- Set buffer type to scratch/readonly before anything else
+	tree_view.Buf.Type.Kind = 2
+	tree_view.Buf.Type.Readonly = true
+	tree_view.Buf.Type.Scratch = true
+
+	-- Set buffer-local display settings
+	tree_view.Buf.Settings["softwrap"] = true
+	tree_view.Buf.Settings["ruler"] = false
+	tree_view.Buf.Settings["autosave"] = false
+	tree_view.Buf.Settings["statusline"] = false
+	tree_view.Buf.Settings["scrollbar"] = false
+
+	-- Resize tree to configured width
+	tree_view:ResizePane(tw)
+
+	update_current_dir(wd)
+end
+
+local function close_tree()
+	if tree_view ~= nil then
+		tree_view:Quit()
+		tree_view = nil
+	end
+end
+
+function toggle_tree(bp, args)
 	if tree_view == nil then
 		open_tree()
 	else
@@ -870,41 +1025,28 @@ function toggle_tree()
 	end
 end
 
--- ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
--- Functions exposed specifically for the user to bind
--- Some are used in callbacks as well
--- ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+-- =============================================================================
+-- NAVIGATION HELPERS
+-- =============================================================================
 
-function uncompress_at_cursor()
-	if CurView() == tree_view then
-		uncompress_target(get_safe_y())
-	end
-end
-
-function compress_at_cursor()
-	if CurView() == tree_view then
-		-- False to not delete y
-		compress_target(get_safe_y(), false)
-	end
-end
-
--- Goes up 1 visible directory (if any)
--- Not local so it can be bound
-function goto_prev_dir()
-	if CurView() ~= tree_view or scanlist_is_empty() then
-		return
-	end
-
+function goto_parent_dir()
+	if tree_view == nil or micro.CurPane() ~= tree_view or scanlist_is_empty() then return end
 	local cur_y = get_safe_y()
-	-- If they try to run it on the ".." do nothing
+	if cur_y > 0 then
+		tree_view.Cursor:UpN(cur_y - scanlist[cur_y].owner)
+		select_line()
+	end
+end
+
+function goto_prev_dir()
+	if tree_view == nil or micro.CurPane() ~= tree_view or scanlist_is_empty() then return end
+	local cur_y = get_safe_y()
 	if cur_y ~= 0 then
 		local move_count = 0
 		for i = cur_y - 1, 1, -1 do
 			move_count = move_count + 1
-			-- If a dir, stop counting
 			if scanlist[i].dirmsg ~= "" then
-				-- Jump to its parent (the ownership)
-				tree_view.Buf.Cursor:UpN(move_count)
+				tree_view.Cursor:UpN(move_count)
 				select_line()
 				break
 			end
@@ -912,28 +1054,19 @@ function goto_prev_dir()
 	end
 end
 
--- Goes down 1 visible directory (if any)
--- Not local so it can be bound
 function goto_next_dir()
-	if CurView() ~= tree_view or scanlist_is_empty() then
-		return
-	end
-
+	if tree_view == nil or micro.CurPane() ~= tree_view or scanlist_is_empty() then return end
 	local cur_y = get_safe_y()
 	local move_count = 0
-	-- If they try to goto_next on "..", pretends the cursor is valid
 	if cur_y == 0 then
 		cur_y = 1
 		move_count = 1
 	end
-	-- Only do anything if it's even possible for there to be another dir
 	if cur_y < #scanlist then
 		for i = cur_y + 1, #scanlist do
 			move_count = move_count + 1
-			-- If a dir, stop counting
 			if scanlist[i].dirmsg ~= "" then
-				-- Jump to its parent (the ownership)
-				tree_view.Buf.Cursor:DownN(move_count)
+				tree_view.Cursor:DownN(move_count)
 				select_line()
 				break
 			end
@@ -941,419 +1074,457 @@ function goto_next_dir()
 	end
 end
 
--- Goes to the parent directory (if any)
--- Not local so it can be keybound
-function goto_parent_dir()
-	if CurView() ~= tree_view or scanlist_is_empty() then
-		return
+-- Follow active file in tree
+local function follow_active_file(bp)
+	if tree_view == nil or bp == tree_view then return end
+	if not config.GetGlobalOption("filemanager.followactive") then return end
+
+	local file_path = bp.Buf.AbsPath
+	if file_path == nil or file_path == "" then return end
+
+	-- Check if file is within current_dir
+	local prefix = current_dir .. "/"
+	if string.sub(file_path, 1, #prefix) ~= prefix then
+		-- File is outside current tree dir — navigate to its parent
+		local dir = filepath.Dir(file_path)
+		if dir ~= current_dir then
+			update_current_dir(dir)
+		end
 	end
 
-	local cur_y = get_safe_y()
-	-- Check if the cursor is even in a valid location for jumping to the owner
-	if cur_y > 0 then
-		-- Jump to its parent (the ownership)
-		tree_view.Buf.Cursor:UpN(cur_y - scanlist[cur_y].owner)
-		select_line()
-	end
-end
-
-function try_open_at_cursor()
-	if CurView() ~= tree_view or scanlist_is_empty() then
-		return
-	end
-
-	try_open_at_y(tree_view.Buf.Cursor.Loc.Y)
-end
-
--- ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
--- Shorthand functions for actions to reduce repeat code
--- ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
--- Used to fail certain actions that we shouldn't allow on the tree_view
-local function false_if_tree(view)
-	if view == tree_view then
-		return false
+	-- Try to find and highlight the file in scanlist
+	for i = 1, #scanlist do
+		if scanlist[i].abspath == file_path then
+			tree_view.Cursor.Loc.Y = i + 2
+			tree_view.Cursor:Relocate()
+			tree_view.Cursor:SelectLine()
+			return
+		end
 	end
 end
 
--- Select the line at the cursor
-local function selectline_if_tree(view)
-	if view == tree_view then
-		select_line()
-	end
+-- =============================================================================
+-- EVENT CALLBACKS
+-- =============================================================================
+
+local function is_tree(bp)
+	return bp == tree_view
 end
 
--- Move the cursor to the top, but don't allow the action
-local function aftermove_if_tree(view)
-	if view == tree_view then
-		if tree_view.Buf.Cursor.Loc.Y < 2 then
-			-- If it went past the "..", move back onto it
-			tree_view.Buf.Cursor:DownN(2 - tree_view.Buf.Cursor.Loc.Y)
+local function false_if_tree(bp)
+	if is_tree(bp) then return false end
+end
+
+local function selectline_if_tree(bp)
+	if is_tree(bp) then select_line() end
+end
+
+local function aftermove_if_tree(bp)
+	if is_tree(bp) then
+		if tree_view.Cursor.Loc.Y < 2 then
+			tree_view.Cursor:DownN(2 - tree_view.Cursor.Loc.Y)
 		end
 		select_line()
 	end
 end
 
-local function clearselection_if_tree(view)
-	if view == tree_view then
-		-- Clear the selection when doing a find, so it doesn't copy the current line
-		tree_view.Buf.Cursor:ResetSelection()
-	end
-end
-
--- ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
--- All the events for certain Micro keys go below here
--- Other than things we flat-out fail
--- ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
--- Close current
-function preQuit(view)
-	if view == tree_view then
-		-- A fake quit function
+-- Close
+function preQuit(bp)
+	if is_tree(bp) then
 		close_tree()
-		-- Don't actually "quit", otherwise it closes everything without saving for some reason
 		return false
 	end
+	-- If quitting the last editor pane, close the tree too so micro exits
+	if tree_view ~= nil then
+		local tab = micro.CurTab()
+		if tab ~= nil and #tab.Panes <= 2 then
+			close_tree()
+		end
+	end
 end
 
--- Close all
-function preQuitAll(view)
+function preQuitAll(bp)
 	close_tree()
 end
 
--- FIXME: Workaround for the weird 2-index movement on cursordown
-function preCursorDown(view)
-	if view == tree_view then
-		tree_view.Buf.Cursor:Down()
+-- Cursor movement
+function preCursorDown(bp)
+	if is_tree(bp) then
+		tree_view.Cursor:Down()
 		select_line()
-		-- Don't actually go down, as it moves 2 indicies for some reason
 		return false
 	end
 end
 
--- Up
-function onCursorUp(view)
-	selectline_if_tree(view)
+function onCursorUp(bp)
+	selectline_if_tree(bp)
 end
 
--- Alt-Shift-{
--- Go to target's parent directory (if exists)
-function preParagraphPrevious(view)
-	if view == tree_view then
-		goto_prev_dir()
-		-- Don't actually do the action
-		return false
-	end
-end
-
--- Alt-Shift-}
--- Go to next dir (if exists)
-function preParagraphNext(view)
-	if view == tree_view then
-		goto_next_dir()
-		-- Don't actually do the action
-		return false
-	end
-end
-
--- PageUp
-function onCursorPageUp(view)
-	aftermove_if_tree(view)
-end
-
--- Ctrl-Up
-function onCursorStart(view)
-	aftermove_if_tree(view)
-end
-
--- PageDown
-function onCursorPageDown(view)
-	selectline_if_tree(view)
-end
-
--- Ctrl-Down
-function onCursorEnd(view)
-	selectline_if_tree(view)
-end
-
-function onNextSplit(view)
-	selectline_if_tree(view)
-end
-
-function onPreviousSplit(view)
-	selectline_if_tree(view)
-end
-
--- On click, open at the click's y
-function preMousePress(view, event)
-	if view == tree_view then
-		local x, y = event:Position()
-		-- Fixes the y because softwrap messes with it
-		local new_x, new_y = tree_view:GetMouseClickLocation(x, y)
-		-- Try to open whatever is at the click's y index
-		-- Will go into/back dirs based on what's clicked, nothing gets expanded
-		try_open_at_y(new_y)
-		-- Don't actually allow the mousepress to trigger, so we avoid highlighting stuff
-		return false
-	end
-end
-
--- Up
-function preCursorUp(view)
-	if view == tree_view then
-		-- Disallow selecting past the ".." in the tree
-		if tree_view.Buf.Cursor.Loc.Y == 2 then
+function preCursorUp(bp)
+	if is_tree(bp) then
+		if tree_view.Cursor.Loc.Y == 2 then
 			return false
 		end
 	end
 end
 
--- Left
-function preCursorLeft(view)
-	if view == tree_view then
-		-- +1 because of Go's zero-based index
-		-- False to not delete y
+-- Left = compress, Right = uncompress
+function preCursorLeft(bp)
+	if is_tree(bp) then
 		compress_target(get_safe_y(), false)
-		-- Don't actually move the cursor, as it messes with selection
 		return false
 	end
 end
 
--- Right
-function preCursorRight(view)
-	if view == tree_view then
-		-- +1 because of Go's zero-based index
+function preCursorRight(bp)
+	if is_tree(bp) then
 		uncompress_target(get_safe_y())
-		-- Don't actually move the cursor, as it messes with selection
 		return false
 	end
 end
 
--- Workaround for tab getting inserted into opened files
--- Ref https://github.com/zyedidia/micro/issues/992
+-- Page up/down
+function onCursorPageUp(bp)
+	aftermove_if_tree(bp)
+end
+
+function onCursorPageDown(bp)
+	selectline_if_tree(bp)
+end
+
+function onCursorStart(bp)
+	aftermove_if_tree(bp)
+end
+
+function onCursorEnd(bp)
+	selectline_if_tree(bp)
+end
+
+-- Split navigation
+function onNextSplit(bp)
+	selectline_if_tree(bp)
+end
+
+function onPreviousSplit(bp)
+	selectline_if_tree(bp)
+end
+
+-- Tab = open
 local tab_pressed = false
 
--- Tab
-function preIndentSelection(view)
-	if view == tree_view then
+function preIndentSelection(bp)
+	if is_tree(bp) then
 		tab_pressed = true
-		-- Open the file
-		-- Using tab instead of enter, since enter won't work with Readonly
-		try_open_at_y(tree_view.Buf.Cursor.Loc.Y)
-		-- Don't actually insert a tab
+		try_open_at_y(tree_view.Cursor.Loc.Y)
 		return false
 	end
 end
 
--- Workaround for tab getting inserted into opened files
--- Ref https://github.com/zyedidia/micro/issues/992
-function preInsertTab(view)
+function preInsertTab(bp)
 	if tab_pressed then
 		tab_pressed = false
 		return false
 	end
 end
--- CtrlL
-function onJumpLine(view)
-	-- Highlight the line after jumping to it
-	-- Also moves you to index 3 (2 in zero-base) if you went to the first 2 lines
-	aftermove_if_tree(view)
-end
 
--- ShiftUp
-function preSelectUp(view)
-	if view == tree_view then
-		-- Go to the file/dir's parent dir (if any)
-		goto_parent_dir()
-		-- Don't actually selectup
+-- Enter = open file/dir
+function preInsertNewline(bp)
+	if is_tree(bp) then
+		try_open_at_y(tree_view.Cursor.Loc.Y)
 		return false
 	end
 end
 
--- CtrlF
-function preFind(view)
-	-- Since something is always selected, clear before a find
-	-- Prevents copying the selection into the find input
-	clearselection_if_tree(view)
+-- Mouse handling
+local last_mouse_y = -1
+
+function preMousePress(bp, event)
+	if is_tree(bp) then
+		return true
+	end
 end
 
--- FIXME: doesn't work for whatever reason
-function onFind(view)
-	-- Select the whole line after a find, instead of just the input txt
-	selectline_if_tree(view)
+function onMousePress(bp, event)
+	if is_tree(bp) then
+		local y = tree_view.Cursor.Loc.Y
+		if y < 2 then
+			tree_view.Cursor.Loc.Y = 2
+			select_line()
+			last_mouse_y = -1
+			return true
+		end
+
+		if y == last_mouse_y then
+			-- Second click on same line: open
+			local save_y = y
+			try_open_at_y(y)
+			-- Restore highlight after pane switch
+			tree_view.Cursor.Loc.Y = save_y
+			tree_view.Cursor:Relocate()
+			tree_view.Cursor:SelectLine()
+			last_mouse_y = -1
+		else
+			-- First click: just highlight
+			select_line()
+			last_mouse_y = y
+		end
+		return true
+	end
 end
 
--- CtrlN after CtrlF
-function onFindNext(view)
-	selectline_if_tree(view)
+-- ShiftUp = parent dir
+function preSelectUp(bp)
+	if is_tree(bp) then
+		goto_parent_dir()
+		return false
+	end
 end
 
--- CtrlP after CtrlF
-function onFindPrevious(view)
-	selectline_if_tree(view)
+-- Paragraph nav = prev/next dir
+function preParagraphPrevious(bp)
+	if is_tree(bp) then
+		goto_prev_dir()
+		return false
+	end
 end
 
--- NOTE: This is a workaround for "cd" not having its own callback
-local precmd_dir
-
-function preCommandMode(view)
-	precmd_dir = WorkingDirectory()
+function preParagraphNext(bp)
+	if is_tree(bp) then
+		goto_next_dir()
+		return false
+	end
 end
 
--- Update the current dir when using "cd"
-function onCommandMode(view)
-	local new_dir = WorkingDirectory()
-	-- Only do anything if the tree is open, and they didn't cd to nothing
+-- Find
+function preFind(bp)
+	if is_tree(bp) then
+		tree_view.Cursor:ResetSelection()
+	end
+end
+
+function onFind(bp)
+	selectline_if_tree(bp)
+end
+
+function onFindNext(bp)
+	selectline_if_tree(bp)
+end
+
+function onFindPrevious(bp)
+	selectline_if_tree(bp)
+end
+
+-- Jump line
+function onJumpLine(bp)
+	aftermove_if_tree(bp)
+end
+
+-- CD detection
+local precmd_dir = ""
+
+function preCommandMode(bp)
+	precmd_dir = get_working_dir()
+end
+
+function onCommandMode(bp)
+	local new_dir = get_working_dir()
 	if tree_view ~= nil and new_dir ~= precmd_dir and new_dir ~= current_dir then
 		update_current_dir(new_dir)
 	end
 end
 
-------------------------------------------------------------------
--- Fail a bunch of useless actions
--- Some of these need to be removed (read-only makes some useless)
-------------------------------------------------------------------
+-- Auto-refresh on save
+function onSave(bp)
+	if tree_view ~= nil and bp ~= tree_view then
 
-function preStartOfLine(view)
-	return false_if_tree(view)
-end
-
-function preEndOfLine(view)
-	return false_if_tree(view)
-end
-
-function preMoveLinesDown(view)
-	return false_if_tree(view)
-end
-
-function preMoveLinesUp(view)
-	return false_if_tree(view)
-end
-
-function preWordRight(view)
-	return false_if_tree(view)
-end
-
-function preWordLeft(view)
-	return false_if_tree(view)
-end
-
-function preSelectDown(view)
-	return false_if_tree(view)
-end
-
-function preSelectLeft(view)
-	return false_if_tree(view)
-end
-
-function preSelectRight(view)
-	return false_if_tree(view)
-end
-
-function preSelectWordRight(view)
-	return false_if_tree(view)
-end
-
-function preSelectWordLeft(view)
-	return false_if_tree(view)
-end
-
-function preSelectToStartOfLine(view)
-	return false_if_tree(view)
-end
-
-function preSelectToEndOfLine(view)
-	return false_if_tree(view)
-end
-
-function preSelectToStart(view)
-	return false_if_tree(view)
-end
-
-function preSelectToEnd(view)
-	return false_if_tree(view)
-end
-
-function preDeleteWordLeft(view)
-	return false_if_tree(view)
-end
-
-function preDeleteWordRight(view)
-	return false_if_tree(view)
-end
-
-function preOutdentSelection(view)
-	return false_if_tree(view)
-end
-
-function preOutdentLine(view)
-	return false_if_tree(view)
-end
-
-function preSave(view)
-	return false_if_tree(view)
-end
-
-function preCut(view)
-	return false_if_tree(view)
-end
-
-function preCutLine(view)
-	return false_if_tree(view)
-end
-
-function preDuplicateLine(view)
-	return false_if_tree(view)
-end
-
-function prePaste(view)
-	return false_if_tree(view)
-end
-
-function prePastePrimary(view)
-	return false_if_tree(view)
-end
-
-function preMouseMultiCursor(view)
-	return false_if_tree(view)
-end
-
-function preSpawnMultiCursor(view)
-	return false_if_tree(view)
-end
-
-function preSelectAll(view)
-	return false_if_tree(view)
-end
-
--- Open/close the tree view
-MakeCommand("tree", "filemanager.toggle_tree", 0)
--- Rename the file/dir under the cursor
-MakeCommand("rename", "filemanager.rename_at_cursor", 0)
--- Create a new file
-MakeCommand("touch", "filemanager.new_file", 0)
--- Create a new dir
-MakeCommand("mkdir", "filemanager.new_dir", 0)
--- Delete a file/dir, and anything contained in it if it's a dir
-MakeCommand("rm", "filemanager.prompt_delete_at_cursor", 0)
--- Adds colors to the ".." and any dir's in the tree view via syntax highlighting
--- TODO: Change it to work with git, based on untracked/changed/added/whatever
-AddRuntimeFile("filemanager", "syntax", "syntax.yaml")
-
--- NOTE: This must be below the syntax load command or coloring won't work
--- Just auto-open if the option is enabled
--- This will run when the plugin first loads
-if GetOption("filemanager-openonstart") == true then
-	-- Check for safety on the off-chance someone's init.lua breaks this
-	if tree_view == nil then
-		open_tree()
-		-- Puts the cursor back in the empty view that initially spawns
-		-- This is so the cursor isn't sitting in the tree view at startup
-		CurView():NextSplit(false)
-	else
-		-- Log error so they can fix it
-		messenger.AddLog(
-			"Warning: filemanager-openonstart was enabled, but somehow the tree was already open so the option was ignored."
-		)
+		refresh_and_select()
 	end
 end
+
+-- Follow active file on pane switch
+function onSetActive(bp)
+	if tree_view ~= nil and bp ~= tree_view then
+		follow_active_file(bp)
+	end
+end
+
+-- Vim-style keybinding handler via rune insertion
+function preRune(bp, r)
+	if not is_tree(bp) then return end
+	if not config.GetGlobalOption("filemanager.vimbindings") then return end
+
+	local char = r
+
+	if char == "j" then
+		-- Down
+		tree_view.Cursor:Down()
+		select_line()
+		return false
+	elseif char == "k" then
+		-- Up
+		if tree_view.Cursor.Loc.Y > 2 then
+			tree_view.Cursor:Up()
+			select_line()
+		end
+		return false
+	elseif char == "h" then
+		-- Collapse / parent
+		compress_target(get_safe_y(), false)
+		return false
+	elseif char == "l" then
+		-- Expand / open
+		local y = get_safe_y()
+		if y > 0 and not scanlist_is_empty() and scanlist[y].dirmsg == "+" then
+			uncompress_target(y)
+		else
+			try_open_at_y(tree_view.Cursor.Loc.Y)
+		end
+		return false
+	elseif char == "o" then
+		-- Open file
+		try_open_at_y(tree_view.Cursor.Loc.Y)
+		return false
+	elseif char == "O" then
+		-- Open in new tab
+		try_open_in_tab(tree_view.Cursor.Loc.Y)
+		return false
+	elseif char == "q" then
+		-- Close tree
+		close_tree()
+		return false
+	elseif char == "a" then
+		-- New file prompt
+		micro.InfoBar():Prompt("New file: ", "", "FileNew", nil, function(name, cancelled)
+			if not cancelled and name ~= "" then
+				create_filedir(name, false)
+			end
+		end)
+		return false
+	elseif char == "A" then
+		-- New dir prompt
+		micro.InfoBar():Prompt("New directory: ", "", "DirNew", nil, function(name, cancelled)
+			if not cancelled and name ~= "" then
+				create_filedir(name, true)
+			end
+		end)
+		return false
+	elseif char == "r" then
+		-- Rename prompt
+		local y = get_safe_y()
+		if y > 0 and not scanlist_is_empty() then
+			local old_name = get_basename(scanlist[y].abspath)
+			micro.InfoBar():Prompt("Rename to: ", old_name, "Rename", nil, function(new_name, cancelled)
+				if not cancelled and new_name ~= "" and new_name ~= old_name then
+					local old_path = scanlist[y].abspath
+					local new_path = dirname_and_join(old_path, new_name)
+					local err = os.Rename(old_path, new_path)
+					if err ~= nil then
+						micro.InfoBar():Error("Rename failed: ", tostring(err))
+						return
+					end
+					scanlist[y].abspath = new_path
+					refresh_and_select()
+					micro.InfoBar():Message("Renamed to: ", new_name)
+				end
+			end)
+		end
+		return false
+	elseif char == "d" then
+		-- Delete (trash)
+		prompt_delete_at_cursor(bp, nil)
+		return false
+	elseif char == "D" then
+		-- Delete (permanent)
+		force_delete_at_cursor(bp, nil)
+		return false
+	elseif char == "y" then
+		-- Copy (yank)
+		copy_at_cursor(bp, nil)
+		return false
+	elseif char == "p" then
+		-- Paste
+		paste_clipboard(bp, nil)
+		return false
+	elseif char == "x" then
+		-- Cut
+		cut_at_cursor(bp, nil)
+		return false
+	elseif char == " " then
+		-- Toggle select
+		local y = get_safe_y()
+		if y > 0 and not scanlist_is_empty() then
+			toggle_select(scanlist[y].abspath)
+			tree_view.Cursor:Down()
+			refresh_and_select()
+		end
+		return false
+	elseif char == "/" then
+		-- Search
+		micro.InfoBar():Prompt("Search: ", "", "Search", nil, function(query, cancelled)
+			if not cancelled then
+				do_search(query)
+				jump_to_next_match()
+			end
+		end)
+		return false
+	elseif char == "n" then
+		-- Next search match
+		jump_to_next_match()
+		return false
+	elseif char == "N" then
+		-- Prev search match
+		jump_to_prev_match()
+		return false
+	elseif char == "m" then
+		-- Bookmark
+		bookmark_current_dir(bp, nil)
+		return false
+	elseif char == "R" then
+		-- Refresh
+
+		update_current_dir(current_dir)
+		return false
+	elseif char == "." then
+		-- Toggle dotfiles
+		local current = config.GetGlobalOption("filemanager.showdotfiles")
+		config.SetGlobalOption("filemanager.showdotfiles", not current)
+		update_current_dir(current_dir)
+		return false
+	end
+
+	-- Block all other rune insertion in tree
+	return false
+end
+
+-- =============================================================================
+-- BLOCK UNWANTED ACTIONS IN TREE
+-- =============================================================================
+
+function preStartOfLine(bp) return false_if_tree(bp) end
+function preEndOfLine(bp) return false_if_tree(bp) end
+function preMoveLinesDown(bp) return false_if_tree(bp) end
+function preMoveLinesUp(bp) return false_if_tree(bp) end
+function preWordRight(bp) return false_if_tree(bp) end
+function preWordLeft(bp) return false_if_tree(bp) end
+function preSelectDown(bp) return false_if_tree(bp) end
+function preSelectLeft(bp) return false_if_tree(bp) end
+function preSelectRight(bp) return false_if_tree(bp) end
+function preSelectWordRight(bp) return false_if_tree(bp) end
+function preSelectWordLeft(bp) return false_if_tree(bp) end
+function preSelectToStartOfLine(bp) return false_if_tree(bp) end
+function preSelectToEndOfLine(bp) return false_if_tree(bp) end
+function preSelectToStart(bp) return false_if_tree(bp) end
+function preSelectToEnd(bp) return false_if_tree(bp) end
+function preDeleteWordLeft(bp) return false_if_tree(bp) end
+function preDeleteWordRight(bp) return false_if_tree(bp) end
+function preOutdentSelection(bp) return false_if_tree(bp) end
+function preOutdentLine(bp) return false_if_tree(bp) end
+function preSave(bp) return false_if_tree(bp) end
+function preCut(bp) return false_if_tree(bp) end
+function preCutLine(bp) return false_if_tree(bp) end
+function preDuplicateLine(bp) return false_if_tree(bp) end
+function prePaste(bp) return false_if_tree(bp) end
+function prePastePrimary(bp) return false_if_tree(bp) end
+function preMouseMultiCursor(bp) return false_if_tree(bp) end
+function preSpawnMultiCursor(bp) return false_if_tree(bp) end
+function preSelectAll(bp) return false_if_tree(bp) end
